@@ -14,6 +14,9 @@
 #include "zend_exceptions.h"
 #include "zend_hash.h"
 #include "zend_smart_str.h"
+#if PHP_VERSION_ID >= 80100
+#include "zend_fibers.h"
+#endif
 #if PHP_VERSION_ID >= 80200
 /* Used for AllowDynamicProperties */
 #include "zend_attributes.h"
@@ -1281,12 +1284,14 @@ static int ast_check_version(zend_long version) {
 }
 
 PHP_FUNCTION(parse_file) {
-	zend_string *filename, *code;
+	zend_string *filename;
+	zend_string * volatile code_vol = NULL;
+	zend_string *code;
 	zend_long version = -1;
 	ast_state_info_t state;
 	zend_ast *ast;
 	zend_arena *arena;
-	php_stream *stream;
+	zend_bool volatile opened = 0;
 	zend_error_handling error_handling;
 
 	if (zend_parse_parameters_throw(ZEND_NUM_ARGS(), "P|l", &filename, &version) == FAILURE) {
@@ -1297,16 +1302,48 @@ PHP_FUNCTION(parse_file) {
 		return;
 	}
 
+#if PHP_VERSION_ID >= 80100
+	zend_fiber_switch_block();
+#endif
 	zend_replace_error_handling(EH_THROW, spl_ce_RuntimeException, &error_handling);
-	stream = php_stream_open_wrapper_ex(filename->val, "rb", REPORT_ERRORS, NULL, NULL);
-	if (!stream) {
+	zend_try {
+		php_stream *stream = php_stream_open_wrapper_ex(filename->val, "rb", REPORT_ERRORS, NULL, NULL);
+		if (stream) {
+			opened = 1;
+			code_vol = php_stream_copy_to_mem(stream, PHP_STREAM_COPY_ALL, 0);
+			php_stream_close(stream);
+		}
+	} zend_catch {
+		if (code_vol) {
+			zend_string_free(code_vol);
+		}
 		zend_restore_error_handling(&error_handling);
+#if PHP_VERSION_ID >= 80100
+		zend_fiber_switch_unblock();
+#endif
+		zend_bailout();
+	} zend_end_try();
+	zend_restore_error_handling(&error_handling);
+#if PHP_VERSION_ID >= 80100
+	zend_fiber_switch_unblock();
+#endif
+
+	code = code_vol;
+
+	if (!opened) {
+		if (!EG(exception)) {
+			ast_throw_exception(spl_ce_RuntimeException,
+				"Failed to open file '%s'", ZSTR_VAL(filename));
+		}
 		return;
 	}
 
-	code = php_stream_copy_to_mem(stream, PHP_STREAM_COPY_ALL, 0);
-	php_stream_close(stream);
-	zend_restore_error_handling(&error_handling);
+	if (UNEXPECTED(EG(exception))) {
+		if (code) {
+			zend_string_free(code);
+		}
+		return;
+	}
 
 	if (!code) {
 		/* php_stream_copy_to_mem will return NULL if the file is empty, strangely. */
