@@ -18,6 +18,9 @@
 /* Used for AllowDynamicProperties */
 #include "zend_attributes.h"
 #endif
+#if PHP_VERSION_ID >= 80300
+#include "zend_call_stack.h"
+#endif
 
 #if PHP_VERSION_ID < 70200
 #error "The php-ast 1.1 release dropped support for php 7.0-7.1. Use php-ast 1.0.16 instead."
@@ -132,10 +135,17 @@
 # define ZEND_DIM_ALTERNATIVE_SYNTAX (1<<1)
 #endif
 
+#ifndef ZEND_CHECK_STACK_LIMIT
+# define AST_MAX_RECURSION_DEPTH 256U
+#endif
+
 /* This contains state of the ast Node creator. */
 typedef struct ast_state_info {
 	zend_long version;
 	zend_long declIdCounter;
+#ifndef ZEND_CHECK_STACK_LIMIT
+	uint32_t depth;
+#endif
 } ast_state_info_t;
 
 typedef struct _ast_flag_info {
@@ -665,7 +675,23 @@ static inline zend_ast **ast_get_children(zend_ast *ast, ast_state_info_t *state
 	}
 }
 
-static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state);
+static inline int ast_check_stack_limit(const ast_state_info_t *state) {
+#ifdef ZEND_CHECK_STACK_LIMIT
+	(void) state;
+	if (UNEXPECTED(zend_call_stack_overflowed(EG(stack_limit)))) {
+		zend_throw_error(NULL, "Maximum call stack size reached during AST conversion");
+		return FAILURE;
+	}
+#else
+	if (UNEXPECTED(state->depth >= AST_MAX_RECURSION_DEPTH)) {
+		zend_throw_error(NULL, "Maximum AST nesting depth of %u reached during AST conversion", AST_MAX_RECURSION_DEPTH);
+		return FAILURE;
+	}
+#endif
+	return SUCCESS;
+}
+
+static int ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state);
 
 static void ast_create_virtual_node_ex(
 		zval *zv, zend_ast_kind kind, zend_ast_attr attr, uint32_t lineno,
@@ -697,15 +723,18 @@ static void ast_create_virtual_node_ex(
 	va_end(va);
 }
 
-static void ast_create_virtual_node(
+static int ast_create_virtual_node(
 		zval *zv, zend_ast_kind kind, zend_ast_attr attr, zend_ast *child, ast_state_info_t *state) {
 	zval child_zv;
-	ast_to_zval(&child_zv, child, state);
+	if (UNEXPECTED(ast_to_zval(&child_zv, child, state) == FAILURE)) {
+		return FAILURE;
+	}
 	ast_create_virtual_node_ex(
 		zv, kind, attr, zend_ast_get_lineno(child), state, 1, &child_zv);
+	return SUCCESS;
 }
 
-static inline void ast_name_to_zval(zend_ast *child, zend_ast *ast, zval *child_zv, int i, ast_state_info_t *state) {
+static inline int ast_name_to_zval(zend_ast *child, zend_ast *ast, zval *child_zv, int i, ast_state_info_t *state) {
 	zend_uchar type;
 	zend_bool is_nullable = 0;
 	if (child->attr & ZEND_TYPE_NULLABLE) {
@@ -734,7 +763,9 @@ static inline void ast_name_to_zval(zend_ast *child, zend_ast *ast, zval *child_
 		ast_create_virtual_node_ex(
 			child_zv, ZEND_AST_TYPE, type, zend_ast_get_lineno(child), state, 0);
 	} else {
-		ast_create_virtual_node(child_zv, AST_NAME, child->attr, child, state);
+		if (UNEXPECTED(ast_create_virtual_node(child_zv, AST_NAME, child->attr, child, state) == FAILURE)) {
+			return FAILURE;
+		}
 	}
 
 	if (is_nullable) {
@@ -744,27 +775,158 @@ static inline void ast_name_to_zval(zend_ast *child, zend_ast *ast, zval *child_
 		ast_create_virtual_node_ex(
 			child_zv, AST_NULLABLE_TYPE, 0, zend_ast_get_lineno(child), state, 1, &tmp);
 	}
+
+	return SUCCESS;
 }
 
-static void ast_fill_children_ht(HashTable *ht, zend_ast *ast, ast_state_info_t *state) {
+static zend_ast **ast_worklist_reserve(
+		zend_ast **stack, zend_ast **inline_stack, size_t *cap, size_t len, uint32_t add) {
+	size_t needed;
+	size_t new_cap;
+
+	if (UNEXPECTED(add > SIZE_MAX - len)) {
+		zend_error_noreturn(E_ERROR, "AST traversal stack overflow");
+	}
+	needed = len + (size_t) add;
+	if (EXPECTED(needed <= *cap)) {
+		return stack;
+	}
+
+	new_cap = *cap;
+	while (new_cap < needed) {
+		if (new_cap > SIZE_MAX / 2) {
+			new_cap = needed;
+			break;
+		}
+		new_cap *= 2;
+	}
+	if (stack == inline_stack) {
+		stack = safe_emalloc(new_cap, sizeof(zend_ast *), 0);
+		memcpy(stack, inline_stack, len * sizeof(zend_ast *));
+	} else {
+		stack = safe_erealloc(stack, new_cap, sizeof(zend_ast *), 0);
+	}
+	*cap = new_cap;
+	return stack;
+}
+
+static void ast_destroy_ast(zend_ast *root) {
+	zend_ast *inline_stack[64];
+	zend_ast **stack = inline_stack;
+	size_t cap = sizeof(inline_stack) / sizeof(inline_stack[0]);
+	size_t len = 0;
+
+	if (!root) {
+		return;
+	}
+
+	stack[len++] = root;
+	while (len > 0) {
+		zend_ast *ast = stack[--len];
+		zend_ast **children;
+		uint32_t i, count;
+
+		if (!ast) {
+			continue;
+		}
+
+		if (ast->kind >= ZEND_AST_VAR) {
+			count = zend_ast_get_num_children(ast);
+			children = ast->child;
+		} else if (zend_ast_is_list(ast)) {
+			zend_ast_list *list = zend_ast_get_list(ast);
+			count = list->children;
+			children = list->child;
+		} else if (zend_ast_is_special(ast) && ast_kind_is_decl(ast->kind)) {
+			zend_ast_decl *decl = (zend_ast_decl *) ast;
+			count = (uint32_t) (sizeof(decl->child) / sizeof(decl->child[0]));
+			stack = ast_worklist_reserve(stack, inline_stack, &cap, len, count);
+			for (i = 0; i < count; ++i) {
+				if (decl->child[i]) {
+					stack[len++] = decl->child[i];
+					decl->child[i] = NULL;
+				}
+			}
+			zend_ast_destroy(ast);
+			continue;
+		} else {
+			zend_ast_destroy(ast);
+			continue;
+		}
+
+		if (count > 0) {
+			stack = ast_worklist_reserve(stack, inline_stack, &cap, len, count);
+			for (i = 0; i < count; ++i) {
+				if (children[i]) {
+					stack[len++] = children[i];
+				}
+			}
+		}
+	}
+
+	if (stack != inline_stack) {
+		efree(stack);
+	}
+}
+
+static int ast_fill_stmt_list_ht(HashTable *ht, zend_ast *root, ast_state_info_t *state) {
+	zend_ast *inline_stack[64];
+	zend_ast **stack = inline_stack;
+	size_t cap = sizeof(inline_stack) / sizeof(inline_stack[0]);
+	size_t len = 0;
+	int ret = SUCCESS;
+
+	stack[len++] = root;
+	while (len > 0) {
+		zend_ast *node = stack[--len];
+		if (!node) {
+			continue;
+		}
+		if (node->kind == ZEND_AST_STMT_LIST) {
+			zend_ast_list *list = zend_ast_get_list(node);
+			uint32_t count = list->children;
+			if (count > 0) {
+				stack = ast_worklist_reserve(stack, inline_stack, &cap, len, count);
+				while (count > 0) {
+					zend_ast *child = list->child[--count];
+					if (child != NULL) {
+						stack[len++] = child;
+					}
+				}
+			}
+		} else {
+			zval child_zv;
+			if (UNEXPECTED(ast_to_zval(&child_zv, node, state) == FAILURE)) {
+				ret = FAILURE;
+				break;
+			}
+			zend_hash_next_index_insert(ht, &child_zv);
+		}
+	}
+
+	if (stack != inline_stack) {
+		efree(stack);
+	}
+	return ret;
+}
+
+static int ast_fill_children_ht(HashTable *ht, zend_ast *ast, ast_state_info_t *state) {
 	uint32_t i, count;
-	zend_bool is_list = zend_ast_is_list(ast);
-	zend_ast **children = ast_get_children(ast, state, &count);
+	zend_bool is_list;
+	zend_ast **children;
 	const zend_ast_kind ast_kind = ast->kind;
+
+	if (ast_kind == ZEND_AST_STMT_LIST) {
+		return ast_fill_stmt_list_ht(ht, ast, state);
+	}
+
+	is_list = zend_ast_is_list(ast);
+	children = ast_get_children(ast, state, &count);
+
 	for (i = 0; i < count; ++i) {
 		zend_ast *child = children[i];
 		zend_string *child_name = !is_list ? ast_kind_child_name(ast_kind, i) : NULL;
 		zval child_zv;
-
-		if (ast_kind == ZEND_AST_STMT_LIST) {
-			if (child != NULL && child->kind == ZEND_AST_STMT_LIST) {
-				ast_fill_children_ht(ht, child, state);
-				continue;
-			}
-			if (child == NULL) {
-				continue;
-			}
-		}
 
 #if PHP_VERSION_ID >= 80000
 		if (state->version < 80) {
@@ -829,18 +991,28 @@ static void ast_fill_children_ht(HashTable *ht, zend_ast *ast, ast_state_info_t 
 
 #endif
 		if (ast_is_name(child, ast, i)) {
-			ast_name_to_zval(child, ast, &child_zv, i, state);
+			if (UNEXPECTED(ast_name_to_zval(child, ast, &child_zv, i, state) == FAILURE)) {
+				return FAILURE;
+			}
 		} else if (child && child->kind == ZEND_AST_TYPE && (child->attr & ZEND_TYPE_NULLABLE)) {
 			child->attr &= ~ZEND_TYPE_NULLABLE;
-			ast_create_virtual_node(&child_zv, AST_NULLABLE_TYPE, 0, child, state);
+			if (UNEXPECTED(ast_create_virtual_node(&child_zv, AST_NULLABLE_TYPE, 0, child, state) == FAILURE)) {
+				return FAILURE;
+			}
 		} else if (ast_kind == ZEND_AST_CLOSURE_USES) {
-			ast_create_virtual_node(&child_zv, AST_CLOSURE_VAR, child->attr, child, state);
+			if (UNEXPECTED(ast_create_virtual_node(&child_zv, AST_CLOSURE_VAR, child->attr, child, state) == FAILURE)) {
+				return FAILURE;
+			}
 		} else if (ast_is_var_name(child, ast, i)) {
-			ast_create_virtual_node(&child_zv, ZEND_AST_VAR, 0, child, state);
+			if (UNEXPECTED(ast_create_virtual_node(&child_zv, ZEND_AST_VAR, 0, child, state) == FAILURE)) {
+				return FAILURE;
+			}
 		} else if (ast_should_normalize_list(child, ast, i)) {
 			if (child) {
 				zval tmp;
-				ast_to_zval(&tmp, child, state);
+				if (UNEXPECTED(ast_to_zval(&tmp, child, state) == FAILURE)) {
+					return FAILURE;
+				}
 				ast_create_virtual_node_ex(
 					&child_zv, ZEND_AST_STMT_LIST, 0, zend_ast_get_lineno(child), state, 1, &tmp);
 			} else {
@@ -858,9 +1030,13 @@ static void ast_fill_children_ht(HashTable *ht, zend_ast *ast, ast_state_info_t 
 #endif
 		} else if (ast_kind == ZEND_AST_LIST && child != NULL) {
 			/* Emulate simple variable list */
-			ast_to_zval(&child_zv, child->child[0], state);
+			if (UNEXPECTED(ast_to_zval(&child_zv, child->child[0], state) == FAILURE)) {
+				return FAILURE;
+			}
 		} else {
-			ast_to_zval(&child_zv, child, state);
+			if (UNEXPECTED(ast_to_zval(&child_zv, child, state) == FAILURE)) {
+				return FAILURE;
+			}
 		}
 		if (child_name) {
 #if PHP_VERSION_ID >= 80200
@@ -888,12 +1064,12 @@ static void ast_fill_children_ht(HashTable *ht, zend_ast *ast, ast_state_info_t 
 			ZVAL_NULL(&tmp);
 			zend_hash_add_new(ht, AST_STR(str_attributes), &tmp);
 			zend_hash_add_new(ht, AST_STR(str_docComment), &tmp);
-			return;
+			return SUCCESS;
 		} else if (ast_kind == ZEND_AST_PROP_GROUP) {
 			zval tmp;
 			ZVAL_NULL(&tmp);
 			zend_hash_add_new(ht, AST_STR(str_attributes), &tmp);
-			return;
+			return SUCCESS;
 		}
 	}
 #endif
@@ -904,7 +1080,7 @@ static void ast_fill_children_ht(HashTable *ht, zend_ast *ast, ast_state_info_t 
 			zval tmp;
 			ZVAL_NULL(&tmp);
 			zend_hash_add_new(ht, AST_STR(str_hooks), &tmp);
-			return;
+			return SUCCESS;
 		}
 	}
 #endif
@@ -941,20 +1117,32 @@ static void ast_fill_children_ht(HashTable *ht, zend_ast *ast, ast_state_info_t 
 		state->declIdCounter++;
 		zend_hash_add_new(ht, AST_STR(str___declId), &id_zval);
 	}
+
+	return SUCCESS;
 }
 
-static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
+static int ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
 	zval tmp_zv;
+	int ret = SUCCESS;
+
+	ZVAL_UNDEF(zv);
 
 	if (ast == NULL) {
 		ZVAL_NULL(zv);
-		return;
+		return SUCCESS;
 	}
 
 	if (ast->kind == ZEND_AST_ZVAL) {
 		ZVAL_COPY(zv, zend_ast_get_zval(ast));
-		return;
+		return SUCCESS;
 	}
+
+	if (UNEXPECTED(ast_check_stack_limit(state) == FAILURE)) {
+		return FAILURE;
+	}
+#ifndef ZEND_CHECK_STACK_LIMIT
+	state->depth++;
+#endif
 
 	switch (ast->kind) {
 #if PHP_VERSION_ID < 70400
@@ -1006,8 +1194,8 @@ static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
 			if (state->version < 80) {
 				// Keep class constants as a list of numerically indexed values in php 8
 				ast->child[0]->attr = ast->attr;
-				ast_to_zval(zv, ast->child[0], state);
-				return;
+				ret = ast_to_zval(zv, ast->child[0], state);
+				goto out;
 			}
 			break;
 #endif
@@ -1016,11 +1204,13 @@ static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
 			if (state->version < 70) {
 				// In versions less than 70, just omit property type information entirely.
 				// ast->child is [type_ast, prop_ast]
-				ast_to_zval(zv, ast->child[1], state);
-				// The property visibility is on the AST_PROP_GROUP node.
-				// Add it to the AST_PROP_DECL node for old
-				AST_NODE_SET_PROP_FLAGS(Z_OBJ_P(zv), ast->attr);
-				return;
+				ret = ast_to_zval(zv, ast->child[1], state);
+				if (EXPECTED(ret == SUCCESS)) {
+					// The property visibility is on the AST_PROP_GROUP node.
+					// Add it to the AST_PROP_DECL node for old
+					AST_NODE_SET_PROP_FLAGS(Z_OBJ_P(zv), ast->attr);
+				}
+				goto out;
 			}
 			break;
 		case ZEND_AST_ASSIGN_COALESCE:
@@ -1030,7 +1220,10 @@ static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
 		case ZEND_AST_CLASS_NAME:
 			if (state->version < 70) {
 				zval name_zval;
-				ast_to_zval(&name_zval, ast->child[0], state);
+				if (UNEXPECTED(ast_to_zval(&name_zval, ast->child[0], state) == FAILURE)) {
+					ret = FAILURE;
+					goto out;
+				}
 				zval class_name_zval;
 				ast_create_virtual_node_ex(
 						&class_name_zval, AST_NAME, ast->child[0]->attr, zend_ast_get_lineno(ast), state, 1, &name_zval);
@@ -1038,7 +1231,7 @@ static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
 				ZVAL_STR_COPY(&const_zval, AST_STR(str_class));
 				ast_create_virtual_node_ex(
 						zv, ZEND_AST_CLASS_CONST, 0, zend_ast_get_lineno(ast), state, 2, &class_name_zval, &const_zval);
-				return;
+				goto out;
 			}
 			break;
 #ifdef ZEND_PARENTHESIZED_CONCAT
@@ -1065,12 +1258,15 @@ static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
 								&class_name_zval, AST_NAME, class_name_ast->attr, zend_ast_get_lineno(class_name_ast), state, 1, &class_name_raw_zval);
 					} else {
 						// e.g. []::class (not a parse error, but a runtime error)
-						ast_to_zval(&class_name_zval, class_name_ast, state);
+						if (UNEXPECTED(ast_to_zval(&class_name_zval, class_name_ast, state) == FAILURE)) {
+							ret = FAILURE;
+							goto out;
+						}
 					}
 
 					ast_create_virtual_node_ex(
 							zv, ZEND_AST_CLASS_NAME, 0, zend_ast_get_lineno(ast), state, 1, &class_name_zval);
-					return;
+					goto out;
 				}
 			}
 			break;
@@ -1103,12 +1299,12 @@ static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
 
 				zend_string *name = zend_ast_get_str(name_ast);
 				if (zend_string_equals_literal_ci(name, "clone")) {
-					ast_create_virtual_node(zv, ZEND_AST_CLONE, 0, arg, state);
-					return;
+					ret = ast_create_virtual_node(zv, ZEND_AST_CLONE, 0, arg, state);
+					goto out;
 				}
 				if (zend_string_equals_literal_ci(name, "exit")) {
-					ast_create_virtual_node(zv, ZEND_AST_EXIT, 0, arg, state);
-					return;
+					ret = ast_create_virtual_node(zv, ZEND_AST_EXIT, 0, arg, state);
+					goto out;
 				}
 			}
 			break;
@@ -1118,19 +1314,22 @@ static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
 				// Convert to call node.
 				uint32_t lineno = zend_ast_get_lineno(ast);
 				zval name_str_zv, name_node_zv, args_zv, arg_zv;
+				if (UNEXPECTED(ast_to_zval(&arg_zv, ast->child[0], state) == FAILURE)) {
+					ret = FAILURE;
+					goto out;
+				}
 				if (ast->kind == ZEND_AST_CLONE) {
 					ZVAL_STR(&name_str_zv, AST_STR(str_clone));
 				} else {
 					ZVAL_STR(&name_str_zv, AST_STR(str_exit));
 				}
-				ast_to_zval(&arg_zv, ast->child[0], state);
 				ast_create_virtual_node_ex(
 						&name_node_zv, AST_NAME, ZEND_NAME_FQ, lineno, state, 1, &name_str_zv);
 				ast_create_virtual_node_ex(
 						&args_zv, ZEND_AST_ARG_LIST, 0, lineno, state, 1, &arg_zv);
 				ast_create_virtual_node_ex(
 						zv, ZEND_AST_CALL, 0, lineno, state, 2, &name_node_zv, &args_zv);
-				return;
+				goto out;
 			}
 			break;
 	}
@@ -1190,7 +1389,12 @@ static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
 		AST_NODE_SET_PROP_FLAGS(obj, ast->attr);
 	}
 
-	ast_fill_children_ht(children, ast, state);
+	if (UNEXPECTED(ast_fill_children_ht(children, ast, state) == FAILURE)) {
+		zval_ptr_dtor(zv);
+		ZVAL_UNDEF(zv);
+		ret = FAILURE;
+		goto out;
+	}
 #if PHP_VERSION_ID < 70400
 	if (ast->kind == ZEND_AST_PROP_DECL && state->version >= 70) {
 		zval type_zval;
@@ -1221,6 +1425,12 @@ static void ast_to_zval(zval *zv, zend_ast *ast, ast_state_info_t *state) {
 				zv, ZEND_AST_CLASS_CONST_GROUP, ast->attr, zend_ast_get_lineno(ast), state, 2, &const_decl_zval, &attributes_zval);
 	}
 #endif
+
+out:
+#ifndef ZEND_CHECK_STACK_LIMIT
+	state->depth--;
+#endif
+	return ret;
 }
 
 static const zend_long versions[] = {50, 60, 70, 80, 85, 90, 100, 110, 120};
@@ -1321,10 +1531,15 @@ PHP_FUNCTION(parse_file) {
 
 	state.version = version;
 	state.declIdCounter = 0;
-	ast_to_zval(return_value, ast, &state);
+#ifndef ZEND_CHECK_STACK_LIMIT
+	state.depth = 0;
+#endif
+	if (UNEXPECTED(ast_to_zval(return_value, ast, &state) == FAILURE)) {
+		RETVAL_NULL();
+	}
 
 	zend_string_free(code);
-	zend_ast_destroy(ast);
+	ast_destroy_ast(ast);
 	zend_arena_destroy(arena);
 }
 
@@ -1350,9 +1565,14 @@ PHP_FUNCTION(parse_code) {
 
 	state.version = version;
 	state.declIdCounter = 0;
-	ast_to_zval(return_value, ast, &state);
+#ifndef ZEND_CHECK_STACK_LIMIT
+	state.depth = 0;
+#endif
+	if (UNEXPECTED(ast_to_zval(return_value, ast, &state) == FAILURE)) {
+		RETVAL_NULL();
+	}
 
-	zend_ast_destroy(ast);
+	ast_destroy_ast(ast);
 	zend_arena_destroy(arena);
 }
 
