@@ -727,7 +727,7 @@ static inline void ast_name_to_zval(zend_ast *child, zend_ast *ast, zval *child_
 			zend_string *new_name = zend_string_init(
 				Z_STRVAL_P(name) + 1, Z_STRLEN_P(name) - 1, 0);
 			zend_string_release(Z_STR_P(name));
-			Z_STR_P(name) = new_name;
+			ZVAL_NEW_STR(name, new_name);
 		}
 	}
 
