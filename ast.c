@@ -1466,7 +1466,13 @@ PHP_FUNCTION(get_metadata) {
 	}
 
 	if (Z_ISUNDEF(AST_G(metadata))) {
-		ast_build_metadata(&AST_G(metadata));
+		if (UNEXPECTED(!AST_G(metadata_cache_enabled))) {
+			ast_build_metadata(return_value);
+			return;
+		}
+		zval metadata;
+		ast_build_metadata(&metadata);
+		ZVAL_COPY_VALUE(&AST_G(metadata), &metadata);
 	}
 
 	ZVAL_COPY(return_value, &AST_G(metadata));
@@ -1550,13 +1556,23 @@ PHP_MINFO_FUNCTION(ast) {
 	zend_string_release(info);
 }
 
+static PHP_GINIT_FUNCTION(ast) {
+	ZVAL_UNDEF(&ast_globals->metadata);
+	ast_globals->metadata_cache_enabled = 0;
+}
+
 PHP_RINIT_FUNCTION(ast) {
 	ZVAL_UNDEF(&AST_G(metadata));
+	AST_G(metadata_cache_enabled) = 1;
 	return SUCCESS;
 }
 
 PHP_RSHUTDOWN_FUNCTION(ast) {
-	zval_ptr_dtor(&AST_G(metadata));
+	zval metadata;
+	AST_G(metadata_cache_enabled) = 0;
+	ZVAL_COPY_VALUE(&metadata, &AST_G(metadata));
+	ZVAL_UNDEF(&AST_G(metadata));
+	zval_ptr_dtor(&metadata);
 	return SUCCESS;
 }
 
@@ -1731,7 +1747,7 @@ zend_module_entry ast_module_entry = {
 	PHP_MINFO(ast),
 	PHP_AST_VERSION,
 	PHP_MODULE_GLOBALS(ast),
-	NULL,
+	PHP_GINIT(ast),
 	NULL,
 	NULL,
 	STANDARD_MODULE_PROPERTIES_EX

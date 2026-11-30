@@ -23,6 +23,7 @@ extern zend_module_entry ast_module_entry;
 
 ZEND_BEGIN_MODULE_GLOBALS(ast)
 	zval metadata;
+	zend_bool metadata_cache_enabled;
 ZEND_END_MODULE_GLOBALS(ast)
 
 ZEND_EXTERN_MODULE_GLOBALS(ast)
